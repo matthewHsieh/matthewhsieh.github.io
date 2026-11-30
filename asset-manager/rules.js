@@ -1112,7 +1112,10 @@ function sizeBreaks(t) {
   const c = compute();
   const assets = num(c.totalAssets);
   if (!(assets > 0)) return out;
-  const add = tradeNotional(t) * (t.side === 'buy' ? 1 : -1);
+  // 2026-11-30：用「開倉／加碼」判斷，不用買賣方向。
+  //   以前用 side === 'buy' 當加碼：回補空單（買進平倉）被算成加曝險、記違規；開空單反而不檢查。
+  //   isOpening：減碼、平倉、回補一律 false，開空、加空、開多、加多才是 true。
+  const add = isOpening(t) ? tradeNotional(t) : 0;
   if (cap && isNum(cap.amount) && !isIndexTrade(t) && add > 0) {
     // 單檔上限的分母是「總曝險上限」，不是總資產：他要的是「這檔佔整個部位的幾 %」。
     // 冷靜期上限 1 倍，兩者相同；上限放到 1.3 倍時單檔跟著變 19.5% 的總資產。
