@@ -983,7 +983,7 @@ function idxLevBreak(t) {
     sym = w?.underlying || null;
     mult = isNum(w?.gearing) && num(w.gearing) > 0 ? num(w.gearing) : 1;
   } else if (!isIndexTrade(t) && t.market !== 'us' && t.market !== 'usopt') sym = t.symbol;
-  const v = tradeNotional(t) * mult;
+  const v = openingNotional(t) * mult;          // 現股當沖的回補腳只算超過平倉的部分
   if (!(v > 0)) return null;
   const L = idxLevNow({ exposure: v, sym });
   const cap = L.target === null ? ruleCap : Math.min(ruleCap, L.target);
@@ -1103,6 +1103,23 @@ function futNotionalBreaks(t) {
   return out;
 }
 
+// 這筆真正「新增」的曝險（元）。減碼、平倉、回補是 0。
+//   2026-12-08：現股（權證）當沖不會留下部位，isOpening 看不到「今天稍早先買的」，
+//   所以 200 張當沖的賣出腳被當成開空、記了單檔上限。改用當天同一檔、比這筆早的淨買賣量判斷：
+//   方向相反的部分是平倉，超過的部分才算新開。
+function openingNotional(t) {
+  if (!isOpening(t)) return 0;
+  const full = tradeNotional(t);
+  if (t.market === 'tw' || t.market === 'warrant') {
+    const key = tradeKey(t), dir = t.side === 'buy' ? 1 : -1, q = num(t.quantity);
+    const net = state.trades.filter((x) => x !== t && x.trade_date === t.trade_date && !isRoll(x)
+      && earlier(x, t.created_at) && tradeKey(x) === key)
+      .reduce((a, x) => a + (x.side === 'buy' ? 1 : -1) * num(x.quantity), 0);
+    if (net * dir < 0 && q > 0) return full * (q - Math.min(Math.abs(net), q)) / q;
+  }
+  return full;
+}
+
 function sizeBreaks(t) {
   const out = [];
   const cap = activeRule('max_position_pct');
@@ -1115,7 +1132,7 @@ function sizeBreaks(t) {
   // 2026-11-30：用「開倉／加碼」判斷，不用買賣方向。
   //   以前用 side === 'buy' 當加碼：回補空單（買進平倉）被算成加曝險、記違規；開空單反而不檢查。
   //   isOpening：減碼、平倉、回補一律 false，開空、加空、開多、加多才是 true。
-  const add = isOpening(t) ? tradeNotional(t) : 0;
+  const add = openingNotional(t);
   if (cap && isNum(cap.amount) && !isIndexTrade(t) && add > 0) {
     // 單檔上限的分母是「總曝險上限」，不是總資產：他要的是「這檔佔整個部位的幾 %」。
     // 冷靜期上限 1 倍，兩者相同；上限放到 1.3 倍時單檔跟著變 19.5% 的總資產。
