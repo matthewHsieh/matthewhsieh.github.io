@@ -7,7 +7,7 @@ import { renderDropWatch } from './riskcard.js';
 import { compute, exposureSlices } from '../portfolio.js';
 import { optPnlAt } from '../instruments.js';
 import { alertOf } from '../alerts.js';
-import { activeRule, shortStatus, stockNotional } from '../rules.js';
+import { activeRule, ddStatus, shortStatus, stockNotional } from '../rules.js';
 import { LEV_BAND, LEV_CAP, idxLevNow } from '../leverage.js';
 import { callOdds, marginShocks, marginState, requiredRiskPct } from '../risk.js';
 import { bindStockOpen } from './stock.js';
@@ -48,6 +48,11 @@ function idxLevCard() {
   const stockLine = sc && L.equity > 0
     ? `<p class="sub ${stv / L.equity > scPct / 100 + 1e-9 ? 'loss' : ''}">個股名目 ${fmt(stv)}，自有資金的 ${fmt(stv / L.equity * 100)}%（上限 ${fmt(scPct)}%：連兩根跌停只傷 5%）</p>`
     : '';
+  // 回撤煞車
+  const d = ddStatus();
+  const ddLine = !d ? '' : `<p class="sub ${d.level ? 'loss' : ''}">回撤：淨資產${d.drop > 0
+    ? `離最高點（${d.peak.date || '現在'}）少 ${fmt(d.drop)}，${fmtMax(d.dd * 100, 1)}%` : '就在最高點'}。煞車線 ${d.lines.join('／')}%${
+    d.level ? `：<b>已到第 ${d.level} 條，${esc(d.act)}</b>` : `，離第一條還有 ${fmt(d.toNext)} 元`}</p>`;
   return `<div class="card">
     <div class="list-title" role="heading" aria-level="2">大盤等效槓桿</div>
     <div class="grid3">
@@ -56,7 +61,7 @@ function idxLevCard() {
       <div class="stat"><div class="label">公式目標</div><div class="value">${t === null ? '–' : fmtX(t)}</div></div>
     </div>
     <p class="sub ${cls}">${esc(verdict)}</p>
-    ${shortLine}${stockLine}
+    ${shortLine}${stockLine}${ddLine}
     <p class="hint">名目 × 每一檔對加權的 beta（最近 250 個交易日），分母是總資產扣掉家人委託的部位${
       L.sleeve > 0 ? `（${fmt(L.sleeve)}）` : ''}。「大跌時」用只拿大盤下跌日估的 beta：這類股票大盤跌的時候跌得比平常的 beta 還多。
       ${s ? `規則：加權${s.above ? '在 200 日線之上 → 1.3 倍' : '跌破 200 日線 → 0.5 倍'}（純趨勢，不做回撤加碼；離 52 週高點 ${pct(s.dd)}）。${

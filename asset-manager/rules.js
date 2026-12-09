@@ -1332,6 +1332,50 @@ function shortTrendBreak(t) {
 }
 
 // 總覽頁用：大盤空單的狀態（淨空要提醒當天平倉；多單出清了空單還在＝避險變裸空）
+// ------------------------------------------------------------
+// 回撤煞車（2026-12-09，他說「MDD 才是問題，吃到一個大的就很難翻」）
+//   10/1 → 11/20 總資產 382 萬 → 60 萬（−84%，要 +525% 才回得來）。重生後三週 +71% 還差很遠。
+//   **用淨資產，不用期貨權益數**：出金、轉帳、付交割款只是搬錢，淨資產不變，不會誤判成回撤。
+//   峰值 = 規則開始日以後每日快照的淨資產最高點（含現在）；回撤 % 的分母用峰值那天的總資產。
+//   三條線 = 金額、1.5 倍、2 倍（預設 10／15／20%）：口數減半 → 只做微台 1 口 → 暫停 3 天。
+//   只擋開新倉與加碼；平倉、減碼永遠放行。
+// ------------------------------------------------------------
+const DD_ACT = ['', '口數減半', '只做微台 1 口', '暫停 3 天，只記錄不交易'];
+
+export function ddStatus() {
+  const rule = activeRule('dd_guard');
+  if (!rule) return null;
+  const step = num(rule.amount) > 0 ? num(rule.amount) : 10;
+  const from = String(rule.started_on || '1900-01-01');
+  const c = compute();
+  const cur = { net: num(c.netAssets), total: num(c.totalAssets), date: null };
+  if (!Number.isFinite(cur.net)) return null;
+  let peak = cur;
+  for (const s of state.snapshots || []) {
+    if (String(s.snap_date) < from || !isNum(s.net_assets)) continue;
+    if (num(s.net_assets) > peak.net) peak = { net: num(s.net_assets), total: num(s.total_assets), date: s.snap_date };
+  }
+  const base = peak.total > 0 ? peak.total : cur.total;
+  const drop = Math.max(0, peak.net - cur.net);
+  const dd = base > 0 ? drop / base : 0;
+  const lines = [step, step * 1.5, step * 2];
+  const level = lines.filter((x) => dd * 100 >= x - 1e-9).length;
+  const toNext = level < 3 ? lines[level] / 100 * base - drop : 0;
+  return { step, lines, dd, drop, level, peak, cur, base, toNext, act: DD_ACT[level] };
+}
+
+function ddBreak(t) {
+  const s = ddStatus();
+  if (!s || s.level === 0 || !isOpening(t)) return null;
+  if (s.level === 2 && t.market === 'futures' && norm(t.symbol) === 'TMF' && num(t.quantity) <= 1) return null;
+  return {
+    kind: 'dd_guard',
+    text: `淨資產離最高點少了 ${fmt(s.drop)} 元（${fmtMax(s.dd * 100, 1)}%），到了第 ${s.level} 條煞車線（${s.lines[s.level - 1]}%）：${s.act}`,
+    why: '回撤的數學不對稱：−20% 要 +25% 才回得來，−50% 要 +100%，10～11 月的 −84% 要 +525%。'
+      + '判斷對不對是另一回事，這條只管一件事：不再掉進一個要翻倍才爬得出來的洞。',
+  };
+}
+
 export function shortStatus() {
   const idxShort = (state.futures || []).filter((f) => f.kind !== 'stock' && f.side === 'short')
     .reduce((a, f) => a + num(f.lots) * futPx(f) * num(f.size), 0);
@@ -1349,6 +1393,8 @@ export function checkRules(t) {
   const il = idxLevBreak(t);
   if (il) out.push(il);
   out.push(...sizeBreaks(t));
+  const ddb = ddBreak(t);
+  if (ddb) out.push(ddb);
   // 期貨名目上限：2026-10-13 的恐慌日回測，懸崖在 3.0 → 3.5 倍
   out.push(...futNotionalBreaks(t));
   // 時間閘門：2026-09-29 之後，這兩條攔的是「連環決定」
