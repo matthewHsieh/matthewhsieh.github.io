@@ -441,6 +441,14 @@ function optRealizedBefore(dateISO, before) {
 
 const crashCap = rule => isNum(rule?.amount) && num(rule.amount) > 0 ? num(rule.amount) : OPT_CRASH_BUDGET;
 
+export const OPT_BUDGET_LOTS = 5;
+
+const realizedUntil = (dateISO, ms) => state.trades.filter(x => x.trade_date === dateISO && isNum(x.realized_pl) && (ms == null || x.created_at && Date.parse(x.created_at) < ms)).reduce((a, x) => a + num(x.realized_pl) * (x.realized_ccy === 'USD' ? num(state.settings.usd_twd) : 1), 0);
+
+const budgetCap = (rule, dateISO, ms) => Math.max(crashCap(rule), realizedUntil(dateISO, ms));
+
+const buyLots = legs => legs.reduce((a, l) => a + (l.t.side === 'buy' ? l.open : 0), 0);
+
 const legGroup = t => `${norm(t.symbol)}|${String(t.opt_expiry)}|${t.opt_cp}`;
 
 const posGroup = o => `${norm(o.contract || 'TXO')}|${String(o.expiry)}|${o.cp}`;
@@ -568,7 +576,7 @@ export function spreadClears(t) {
   if (open <= 1e-9) return null;
   const e = spreadAtEntry(t, open);
   if (!e.joins || e.uncovered.length || !(e.pairs > 0)) return null;
-  const cap = crashCap(rule);
+  const cap = budgetCap(rule, t.trade_date, e.last.start);
   if (e.priorLoss > cap + 1e-6 && e.loss <= cap + 1e-6) return new Date(e.last.start - 1e3).toISOString();
   return null;
 }
@@ -581,8 +589,8 @@ function crashCallBreaks(t) {
   const open = openingLots(t);
   if (open <= 1e-9) return [];
   const cap = crashCap(rule);
-  const why = budget ? '多空都可以做，但要有額度：一筆不超過金額、一天兩筆、虧滿金額就停、不准往下加碼。賺錢的那幾組都是 10 口左右、分批出；虧大的都是攤平攤出來的。' : '判斷可以用，但要有上限：大跌日才買 call、一筆不超過額度、一天兩筆、虧滿額度就停。' + '做對的那幾次，問題也不在方向，而在權利金是額度的好幾倍；同樣的動作在失控的時候會把獲利吐回去。';
-  if (budget) return budgetBreaks(t, open, cap, K, why);
+  const why = budget ? `用賺來的錢做：一筆權利金不超過「${fmt(cap)} 元或今天已實現的獲利」取大的、一筆最多 ${OPT_BUDGET_LOTS} 口、虧滿 ${fmt(cap)} 就停、不做賣方、不准往下加碼。` : '判斷可以用，但要有上限：大跌日才買 call、一筆不超過額度、一天兩筆、虧滿額度就停。' + '做對的那幾次，問題也不在方向，而在權利金是額度的好幾倍；同樣的動作在失控的時候會把獲利吐回去。';
+  if (budget) return budgetBreaks(t, open, cap, K, why, rule);
   if (t.side === 'sell') {
     return [ {
       kind: K,
@@ -631,7 +639,7 @@ function crashCallBreaks(t) {
   return out;
 }
 
-function budgetBreaks(t, open, cap, K, why) {
+function budgetBreaks(t, open, cap, K, why, rule) {
   const e = spreadAtEntry(t, open);
   const out = [];
   if (t.side === 'sell' && e.uncovered.length) {
@@ -644,18 +652,22 @@ function budgetBreaks(t, open, cap, K, why) {
   }
   if (t.side === 'sell' && !e.joins) return out;
   const isSpread = e.pairs > 0;
-  if (e.loss > cap + 1e-6) {
+  const lim = budgetCap(rule, t.trade_date, e.joins ? e.last.start : null);
+  if (e.loss > lim + 1e-6) {
     out.push({
       kind: K,
       why: isSpread ? why : why + '（如果這是價差的買進腳：5 分鐘內記上賣出腳，額度改看整組，這筆違規會自動撤銷）',
-      text: isSpread ? `這一組價差最多虧 ${fmt(e.loss)} 元，超過一筆上限 ${fmt(cap)} 元（超出 ${fmt(e.loss - cap)} 元）` : `這一筆權利金 ${fmt(e.loss)} 元，超過一筆上限 ${fmt(cap)} 元（超出 ${fmt(e.loss - cap)} 元）`
+      text: isSpread ? `這一組價差最多虧 ${fmt(e.loss)} 元，超過一筆上限 ${fmt(lim)} 元（超出 ${fmt(e.loss - lim)} 元）` : `這一筆權利金 ${fmt(e.loss)} 元，超過一筆上限 ${fmt(lim)} 元（超出 ${fmt(e.loss - lim)} 元）`
     });
   }
-  const count = e.cl.length + (e.joins ? 0 : 1);
-  if (count > OPT_CRASH_MAX) out.push({
+  const lots = buyLots([ ...e.joins ? e.last.legs : [], {
+    t: t,
+    open: open
+  } ]);
+  if (lots > OPT_BUDGET_LOTS + 1e-9) out.push({
     kind: K,
     why: why,
-    text: `今天第 ${fmt(count)} 筆選擇權新倉，一天最多 ${fmt(OPT_CRASH_MAX)} 筆`
+    text: `這一筆買進 ${fmt(lots)} 口，一筆最多 ${fmt(OPT_BUDGET_LOTS)} 口`
   });
   const lost = optRealizedBefore(t.trade_date, null);
   if (lost <= -cap) out.push({
@@ -686,15 +698,17 @@ function crashCallAudit(day, dateISO, rule) {
     cls.forEach((c, i) => {
       if (c.uncovered.length) return;
       const why = [];
-      if (c.loss > cap + 1e-6) why.push(`${c.pairs > 0 ? '價差最多虧' : '權利金'} ${fmt(c.loss)}，上限 ${fmt(cap)}`);
-      if (i >= OPT_CRASH_MAX) why.push(`第 ${i + 1} 筆，一天最多 ${OPT_CRASH_MAX} 筆`);
+      const lim = Math.max(cap, realizedUntil(dateISO, c.start));
+      if (c.loss > lim + 1e-6) why.push(`${c.pairs > 0 ? '價差最多虧' : '權利金'} ${fmt(c.loss)}，上限 ${fmt(lim)}`);
+      const lots = buyLots(c.legs);
+      if (lots > OPT_BUDGET_LOTS + 1e-9) why.push(`買進 ${fmt(lots)} 口，一筆最多 ${OPT_BUDGET_LOTS} 口`);
       const lost = state.trades.filter(x => x.trade_date === dateISO && x.market === 'option' && isNum(x.realized_pl) && x.created_at && Date.parse(x.created_at) < c.start).reduce((a, x) => a + num(x.realized_pl), 0);
       if (lost <= -cap) why.push(`之前選擇權已實現 ${fmt(lost)}`);
       if (why.length) bad.push(`${hm(c.start)} ${[ ...new Set(c.legs.map(l => tradeLabel(l.t))) ].join('＋')}（${why.join('；')}）`);
     });
     if (bad.length) out.push({
       kind: K,
-      text: `選擇權超出額度或次數 ${bad.length} 筆`,
+      text: `選擇權超出額度或口數 ${bad.length} 筆`,
       detail: bad.join('、')
     });
   }

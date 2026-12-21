@@ -15,7 +15,7 @@ export const DEFAULT_SETTINGS = {
   usd_twd: 32
 };
 
-export const BUILD = '2026-12-19.1';
+export const BUILD = '2026-12-21.1';
 
 export const state = {
   user: null,
