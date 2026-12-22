@@ -15,7 +15,7 @@ export const DEFAULT_SETTINGS = {
   usd_twd: 32
 };
 
-export const BUILD = '2026-12-21.1';
+export const BUILD = '2026-12-22.1';
 
 export const state = {
   user: null,
@@ -57,6 +57,7 @@ export const state = {
   etfScope: 'tw',
   etfOpen: '',
   marketLive: [],
+  idxDaily: [],
   _live: null,
   screenOpen: false,
   mapPick: null,

@@ -69,7 +69,7 @@ function sameDayReverse(t, before) {
   return state.trades.filter(x => x !== t && x.trade_date === t.trade_date && x.side !== t.side && !isRoll(x) && earlier(x, before) && tradeKey(x) === key);
 }
 
-const optOwnRule = t => t.market === 'option' && !!(activeRule('opt_crash_call') || activeRule('opt_budget'));
+const optOwnRule = t => t.market === 'option' && !!(activeRule('opt_crash_call') || activeRule('opt_budget') || activeRule('opt_reversal'));
 
 const dayExempt = t => optOwnRule(t) || t.market === 'futures' && t.fut_kind !== 'stock';
 
@@ -582,6 +582,8 @@ export function spreadClears(t) {
 }
 
 function crashCallBreaks(t) {
+  const rev = activeRule('opt_reversal');
+  if (rev) return t.market === 'option' ? reversalBreaks(t, rev) : [];
   const rule = activeRule('opt_budget') || activeRule('opt_crash_call');
   if (!rule || t.market !== 'option') return [];
   const budget = rule.kind === 'opt_budget';
@@ -674,6 +676,142 @@ function budgetBreaks(t, open, cap, K, why, rule) {
     kind: K,
     why: why,
     text: `選擇權今天已實現 ${fmt(lost)}，虧滿 ${fmt(cap)} 就停`
+  });
+  return out;
+}
+
+export const OPT_REV_RANGE = 3e3;
+
+export const OPT_REV_DAY = 1e3;
+
+export const OPT_REV_DAYS = 4;
+
+export const OPT_REV_OTM_TODAY = 500;
+
+export const OPT_REV_OTM = 1e3;
+
+function revWindow(dateISO, useLive) {
+  const rows = (state.idxDaily || []).filter(r => String(r.d).slice(0, 10) <= dateISO).sort((a, b) => String(a.d) < String(b.d) ? 1 : -1).slice(0, OPT_REV_DAYS);
+  if (!rows.length) return null;
+  const last = rows[0];
+  const live = useLive ? (state.marketLive || []).find(x => x.market === 'idx' && norm(x.symbol) === 'TAIEX') : null;
+  const now = live && isNum(live.price) ? num(live.price) : null;
+  return {
+    hi: Math.max(...rows.map(r => num(r.high))),
+    lo: Math.min(...rows.map(r => num(r.low))),
+    dayHi: num(last.high),
+    dayLo: num(last.low),
+    prev: isNum(last.prev_close) ? num(last.prev_close) : null,
+    now: now
+  };
+}
+
+function revAllowed(cp, w) {
+  const call = cp === 'call';
+  const ref = w.now;
+  const range = call ? w.hi - (ref ?? w.dayLo) : (ref ?? w.dayHi) - w.lo;
+  const day = w.prev == null ? 0 : call ? w.prev - w.dayLo : w.dayHi - w.prev;
+  if (range >= OPT_REV_RANGE - 1e-9 || day >= OPT_REV_DAY - 1e-9) return null;
+  return call ? `近 ${OPT_REV_DAYS} 天最高 ${fmt(w.hi)}，${ref == null ? '今天最低' : '現在'}只回落 ${fmt(range)} 點（要 ${fmt(OPT_REV_RANGE)}）；今天最多只跌 ${fmt(day)} 點（要 ${fmt(OPT_REV_DAY)}）` : `近 ${OPT_REV_DAYS} 天最低 ${fmt(w.lo)}，${ref == null ? '今天最高' : '現在'}只上漲 ${fmt(range)} 點（要 ${fmt(OPT_REV_RANGE)}）；今天最多只漲 ${fmt(day)} 點（要 ${fmt(OPT_REV_DAY)}）`;
+}
+
+function revOtm(t, w) {
+  const k = num(t.opt_strike);
+  if (!(k > 0)) return null;
+  const need = optSettleISO(t.opt_expiry) <= t.trade_date ? OPT_REV_OTM_TODAY : OPT_REV_OTM;
+  const call = t.opt_cp === 'call';
+  const ref = w.now ?? (call ? w.dayLo : w.dayHi);
+  const gap = call ? k - ref : ref - k;
+  if (gap >= need - 1e-9) return null;
+  return `履約價 ${fmt(k)} 離加權 ${fmt(ref)} 只有 ${fmt(gap)} 點價外，${need === OPT_REV_OTM_TODAY ? '當天到期' : '還有天數'}要至少 ${fmt(need)} 點`;
+}
+
+const REV_WHY = '期貨都還沒有穩定獲利，憑什麼打選擇權。日常選擇權全部 ban；只准短時間暴衝之後反向買超價外，' + '小金額、可以歸零。';
+
+function reversalBreaks(t, rule) {
+  const K = 'opt_reversal';
+  const open = openingLots(t);
+  if (open <= 1e-9) return [];
+  if (t.side === 'sell') return [ {
+    kind: K,
+    why: REV_WHY,
+    text: `賣出${cpLabel(t.opt_cp)}＝做賣方，這條不准`
+  } ];
+  const cap = crashCap(rule);
+  const out = [];
+  const w = revWindow(t.trade_date, true);
+  if (!w) out.push({
+    kind: K,
+    why: REV_WHY,
+    text: '抓不到加權指數最近幾天的高低點，無法判定是不是暴漲暴跌之後（這筆先記成違規，事後檢討會再看一次）'
+  }); else {
+    const dir = revAllowed(t.opt_cp, w);
+    if (dir) out.push({
+      kind: K,
+      why: REV_WHY,
+      text: `不是暴${t.opt_cp === 'call' ? '跌' : '漲'}之後：${dir}`
+    });
+    const otm = revOtm(t, w);
+    if (otm) out.push({
+      kind: K,
+      why: REV_WHY,
+      text: otm
+    });
+  }
+  const today = optReplay(state.trades.filter(x => x.trade_date === t.trade_date && x.market === 'option').sort(byCreated));
+  const cl = callClusters(today, true);
+  const last = cl[cl.length - 1];
+  const joins = !!last && Date.now() - last.end <= OPT_CLUSTER_MS;
+  const prem = optPremium(t, open) + (joins ? last.prem : 0);
+  if (prem > cap + 1e-6) out.push({
+    kind: K,
+    why: REV_WHY,
+    text: `這一筆權利金 ${fmt(prem)} 元，超過上限 ${fmt(cap)} 元`
+  });
+  const lost = optRealizedBefore(t.trade_date, null);
+  if (lost <= -cap) out.push({
+    kind: K,
+    why: REV_WHY,
+    text: `選擇權今天已實現 ${fmt(lost)}，虧滿 ${fmt(cap)} 就停`
+  });
+  return out;
+}
+
+function reversalAudit(day, dateISO, rule) {
+  const K = 'opt_reversal';
+  const cap = crashCap(rule);
+  const rep = optReplay(day.filter(t => t.market === 'option').sort(byCreated));
+  if (!rep.length) return [];
+  const out = [];
+  const shorts = rep.filter(r => r.t.side === 'sell' && r.open > 1e-9);
+  if (shorts.length) out.push({
+    kind: K,
+    text: `做了選擇權賣方 ${shorts.length} 筆`,
+    detail: shorts.map(r => `${tradeLabel(r.t)} ${fmt(r.open)} 口`).join('、')
+  });
+  const w = revWindow(dateISO, false);
+  const hm = ms => new Date(ms + TPE).toISOString().slice(11, 16);
+  const bad = [];
+  for (const c of callClusters(rep, true)) {
+    const why = [];
+    if (w) {
+      for (const cp of new Set(c.rows.map(x => x.opt_cp))) {
+        if (revAllowed(cp, w)) why.push(`${cp === 'call' ? '沒有暴跌就買 call' : '沒有暴漲就買 put'}`);
+      }
+      for (const x of c.rows) {
+        const o = revOtm(x, w);
+        if (o) why.push(o);
+      }
+    }
+    if (c.prem > cap + 1e-6) why.push(`權利金 ${fmt(c.prem)}，上限 ${fmt(cap)}`);
+    const lost = state.trades.filter(x => x.trade_date === dateISO && x.market === 'option' && isNum(x.realized_pl) && x.created_at && Date.parse(x.created_at) < c.start).reduce((a, x) => a + num(x.realized_pl), 0);
+    if (lost <= -cap) why.push(`之前選擇權已實現 ${fmt(lost)}`);
+    if (why.length) bad.push(`${hm(c.start)} ${[ ...new Set(c.rows.map(tradeLabel)) ].join('＋')}（${[ ...new Set(why) ].join('；')}）`);
+  }
+  if (bad.length) out.push({
+    kind: K,
+    text: `不合「逆勢買超價外」的選擇權 ${bad.length} 筆`,
+    detail: bad.join('、')
   });
   return out;
 }
@@ -1503,6 +1641,8 @@ export function breaksOn(dateISO) {
   if (crash && dateISO >= crash.started_on) out.push(...crashCallAudit(day, dateISO, crash));
   const budgetRule = activeRule('opt_budget');
   if (budgetRule && dateISO >= budgetRule.started_on) out.push(...crashCallAudit(day, dateISO, budgetRule));
+  const revRule = activeRule('opt_reversal');
+  if (revRule && dateISO >= revRule.started_on) out.push(...reversalAudit(day, dateISO, revRule));
   const offRule = activeRule('off_list_cap');
   if (offRule && dateISO >= offRule.started_on && dateISO === todayISO()) {
     const le = listExposure(dateISO);

@@ -27,7 +27,10 @@ const MARKET_QUERIES = {
     p_days: 10
   }),
   themeEtf: () => sb.rpc('theme_etf', {}),
-  marketLive: () => sb.from('market_live').select('*')
+  marketLive: () => sb.from('market_live').select('*'),
+  idxDaily: () => sb.from('idx_daily').select('d,high,low,close,prev_close').order('d', {
+    ascending: false
+  }).limit(10)
 };
 
 const personalQueries = uid => ({
